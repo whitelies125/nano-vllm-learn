@@ -1,4 +1,4 @@
-我对 PagedAttention 的理解，大致可简单概括为：内存池+分页管理+智能指针（引用计数）+双向链表。
+我对 PagedAttention 的理解，大致可简单概括为：内存池+分页管理+引用计数+双向链表。
 
 ### 要解决的问题
 
@@ -29,14 +29,14 @@ PagedAttention 的提效思路基本与《操作系统》中分页存储管理�
 则表明这个 Sequence 使用 3 个逻辑块，对应的物理块是 7，2，11。
 
 ```python
-	# decode 阶段计算出要处理的 token 的物理显存位置
+	# decode 阶段计算出要处理的 token 的 slot
 	slot_mapping.append(seq.block_table[-1] * self.block_size + seq.last_block_num_tokens - 1)
 ```
 
-decode 阶段处理 token 的物理显存位置 = 物理块号 x 块大小 + 块内偏移（要处理的 Token 号）
+decode 阶段处理 token 的 slot 索引 = 物理块号 x 块大小 + 块内偏移（要处理的 Token 号）
 #### 内部碎片
 
-朴素的连续分配管理方式，需要分配足够长的显存，事实上会浪费更多显存空间未充分利用。
+朴素的连续分配管理方式，需要分配预留的显存以备用，事实上会浪费很多显存空间未充分利用。
 采用非连续分页管理方式，现在最多浪费一个 KV Block 内 N-1 个 Token 的显存大小未充分利用。
 
 内部碎片浪费率下降。
@@ -49,7 +49,7 @@ decode 阶段处理 token 的物理显存位置 = 物理块号 x 块大小 + 块
 外部碎片浪费率下降。
 ### BlockManager
 
-与通常的内存池思路一致，预先分配好一块显存，以 Block 为单位进行进行管理。
+与通常的内存池思路一致，预先分配好一块显存，以 Block 为单位进行管理。
 
 以 nano-vllm 为例，使用 BlockManager 对 Block 进行管理，其中主要的数据结构有：
 
@@ -58,7 +58,7 @@ class BlockManager:
     def __init__(self, num_blocks: int, block_size: int):
         self.blocks # 保存 Block 的 list
         self.hash_to_block_id: # hash 映射到 block_id 的 map
-        self.free_block_ids: # 无逻辑块使用的 block_id 的 deque(双向链表)
+        self.free_block_ids: # 无逻辑块使用的 block_id 的 deque
         self.used_block_ids: # 有逻辑块使用中的 block_id 的 set
 ```
 
@@ -73,10 +73,10 @@ class BlockManager:
 
 自然的，只需要修改 Seq 的 Block Table，即可实现 Block 的复用。
 
-例如，两个 Seq 的逻辑块和物理块可能是这样的，其中物理块 2，5，6 被复用：
+例如，两个 Seq 的逻辑块和物理块可能是这样的，其中物理块 7，2，9 被复用：
 ```python
 	seq_1.block_table = [7,2,9,5,6,12,15]
-	seq_2.block_table = [9,2,3,5,6,13]
+	seq_2.block_table = [7,2,9,3,8,13]
 ```
 
 因此，对于一个物理块，还需要记录其被多少个逻辑块使用，仅当最后一个使用该物理块的逻辑块释放时，才是真正的释放。
@@ -112,7 +112,6 @@ class BlockManager:
 2. 如果 hash 命中，
    此时 Block 可能在 used_block_id 中，则直接引用计数+1；
    此时 Block 也可能在 free_block_ids 中，则直接取出到 used_block_id 使用。
-   （这就是为什么数据结构要使用双向链表，因为会从中间删除元素）
 #### 释放
 
 ```python
@@ -126,7 +125,7 @@ class BlockManager:
         seq.block_table.clear()
 ```
 
-一个逻辑块释放时，此时 Block在 used_block_id 中，首先引用计数 -1。如果引用计数 -1 后为 0，则移动到 free_block_id。
+一个逻辑块释放时，此时 Block在 used_block_ids 中，首先引用计数 -1。如果引用计数 -1 后为 0，则移动到 free_block_ids。
 
 注意的是，释放 block 并不会 memset 置零其中的数据，这是为了方便万一申请时 cache 命中了，还能直接复用。
 ##### 逆序释放
@@ -148,7 +147,7 @@ class BlockManager:
 这是因为，Block 使用 Hash 来计算是否缓存命中，而 Hash 的计算方式依赖自身以及排序在前的一个 Block 的信息。
 递归定义下，也就是 Block 的 Hash 依赖自身以及排序在该 Block 之前的所有 Block 的信息。
 
-因此，一个 Seq 的 Block 中，排序越往前的 Block，其缓存命中可复用的可能性越高；排序越往后的 Block，缓存命中的可能性越低。=
+因此，一个 Seq 的 Block 中，排序越往前的 Block，其缓存命中可复用的可能性越高；排序越往后的 Block，缓存命中的可能性越低。
 毕竟越往后，内容越多，内容完全一致的可能性更低了。
 
 所以，将排序靠前的 Block 释放时放在 free_block_ids 的末尾，使缓存命中可能性低的 Block 先从链表头取出被覆写，可以延长缓存可能性高的 Block 被命中的时间窗口。
